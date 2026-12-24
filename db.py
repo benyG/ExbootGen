@@ -6,7 +6,13 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, date, time, timedelta
 from threading import Lock
 from typing import Iterable, Optional, Union
-from question_checks import answer_value, encode_answer, find_oversized_answers
+from question_checks import (
+    AnswerTooLongError,
+    answer_value,
+    encode_answer,
+    find_oversized_answers,
+    oversized_reasons,
+)
 from config import (
     DB_CONFIG,
     DB_EXECUTOR_MAX_WORKERS,
@@ -1693,16 +1699,24 @@ def mark_answers_correct(question_id, answer_ids):
 
 
 def add_answers(question_id, answers):
-    """Insert new answers for a question."""
+    """Insert new answers for a question.
+
+    Raises ``AnswerTooLongError``, before writing anything, when an answer does
+    not fit in ``answers.text``.
+    """
     if not answers:
         return
+    encoded = [
+        json.dumps({k: v for k, v in ans.items() if k != 'isok'}, ensure_ascii=False)
+        for ans in answers
+    ]
+    oversized = oversized_reasons(encoded)
+    if oversized:
+        raise AnswerTooLongError(" ; ".join(oversized))
     conn = get_connection()
     cursor = conn.cursor()
     try:
-        for ans in answers:
-            ans_json = json.dumps(
-                {k: v for k, v in ans.items() if k != 'isok'}, ensure_ascii=False
-            )[:700]
+        for ans, ans_json in zip(answers, encoded):
             isok = int(ans.get('isok', 0))
             try:
                 cursor.execute(

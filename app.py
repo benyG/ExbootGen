@@ -121,6 +121,7 @@ from module_blueprints import module_blueprints_bp
 from move import move_bp
 from reloc import reloc_bp
 from pdf_importer import pdf_bp
+from question_checks import AnswerTooLongError
 from quest import quest_bp
 from edit_questions import edit_question_bp
 from articles import (
@@ -3867,6 +3868,9 @@ def run_fix(context: JobContext, provider_id: int, cert_id: int, action: str) ->
             result = responses[0] or {}
             try:
                 updated = apply_result(result)
+            except AnswerTooLongError as exc:
+                context.log(f"Question {qid} à compléter à la main : {exc}.")
+                updated = False
             except Exception as exc:
                 context.log(f"Erreur base de données pour la question {qid}: {exc}")
                 return

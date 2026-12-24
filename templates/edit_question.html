@@ -1536,8 +1536,10 @@
           isok: item.querySelector('input[type="checkbox"]').checked,
           meta,
         };
-      }).filter(item => item.value);
-      if (!answers.length) {
+      });
+      // Les choix vides sont envoyés aussi (le serveur les ignore) : le numéro
+      // d'un choix trop long est alors celui affiché à l'écran.
+      if (!answers.some(item => item.value)) {
         saveStatus.textContent = 'Ajoutez au moins une réponse.';
         return;
       }
