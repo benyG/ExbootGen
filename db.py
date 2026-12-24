@@ -6,6 +6,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, date, time, timedelta
 from threading import Lock
 from typing import Iterable, Optional, Union
+from question_checks import answer_value, encode_answer, find_oversized_answers
 from config import (
     DB_CONFIG,
     DB_EXECUTOR_MAX_WORKERS,
@@ -1301,6 +1302,9 @@ def insert_questions(domain_id, questions_json, scenario_type_str):
     dans ``quest_ans``. En cas de doublon sur la table ``answers`` (unicité du
     JSON), l'id existant est réutilisé. La colonne ``descr`` de ``questions``
     reçoit la valeur de ``diagram_descr``.
+
+    Le JSON d'une réponse n'est jamais coupé. S'il dépasse la taille de la
+    colonne, la question entière est mise de côté et renvoyée dans ``set_aside``.
     """
     # Mappage pour la conversion
     ty_num = ty_mapping.get(scenario_type_str, 1)
@@ -1308,6 +1312,7 @@ def insert_questions(domain_id, questions_json, scenario_type_str):
     conn = get_connection()
     cursor = conn.cursor()
     q_imported = q_skipped = a_imported = a_reused = 0
+    set_aside = []
     try:
         num_questions = len(questions_json.get("questions", []))
         logging.info(f"Inserting {num_questions} questions into domain {domain_id}.")
@@ -1328,6 +1333,12 @@ def insert_questions(domain_id, questions_json, scenario_type_str):
                 question_text = full_text
             else:
                 question_text = text
+
+            oversized = find_oversized_answers(question)
+            if oversized:
+                logging.warning("Question set aside: %s", "; ".join(oversized))
+                set_aside.append({"question": question, "reasons": oversized})
+                continue
 
             # Conversion du niveau
             level_num = level_mapping.get(question.get("level", "medium"), 1)
@@ -1387,16 +1398,10 @@ def insert_questions(domain_id, questions_json, scenario_type_str):
 
             # Insertion des réponses
             for answer in question.get("answers", []):
-                raw_val = (answer.get("value") or answer.get("text") or "").strip()
-                if not raw_val:
+                if not answer_value(answer):
                     continue
 
-                # Construit un objet JSON sans le champ isok, en normalisant la clé 'value'
-                answer_data = {
-                    k: v for k, v in answer.items() if k not in ("isok", "value", "text")
-                }
-                answer_data["value"] = raw_val
-                answer_json = json.dumps(answer_data, ensure_ascii=False)[:700]
+                answer_json = encode_answer(answer)
                 isok = int(answer.get("isok", 0))
 
                 try:
@@ -1434,6 +1439,7 @@ def insert_questions(domain_id, questions_json, scenario_type_str):
             "skipped_questions": q_skipped,
             "imported_answers": a_imported,
             "reused_answers": a_reused,
+            "set_aside": set_aside,
         }
     except Exception as e:
         conn.rollback()

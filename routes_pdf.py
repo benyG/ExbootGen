@@ -3,7 +3,10 @@ import io
 import os
 import re
 import json
+import math
 import uuid
+from collections import Counter
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Dict, Any, List, Optional
 
@@ -17,6 +20,7 @@ from google.cloud import storage
 from flask import Blueprint, request, jsonify
 from pdf2image import convert_from_path
 from config import DB_CONFIG, GCS_BUCKET_NAME, GCS_UPLOAD_FOLDER
+from question_checks import encode_answer, find_question_issues, split_questions
 
 routes_pdf = Blueprint("routes_pdf", __name__)
 
@@ -83,50 +87,238 @@ _TABLE_COL_TOLERANCE = 40
 _MIN_IMAGE_WIDTH = 24
 _MIN_IMAGE_HEIGHT = 24
 _MIN_IMAGE_AREA = 600
-_HEADER_BAND_Y1 = 40.6933
-_FOOTER_BAND_Y0 = 1169.2079
+# Deux textes à moins de 3 points de hauteur sont sur la même ligne.
+_ROW_TOLERANCE = 3.0
+# Un en-tête ou un pied de page revient sur au moins 40 % des pages (et 2 pages).
+_FURNITURE_MIN_SHARE = 0.4
+# Une image ou un cadre qui couvre presque toute la page est un fond de page.
+_BACKGROUND_MIN_SHARE = 0.85
+
+
+@dataclass
+class _TextLine:
+    rect: fitz.Rect
+    text: str
+
+
+@dataclass
+class _PageContent:
+    """Ce que contient une page, avant de retirer en-têtes et pieds de page."""
+    rect: fitz.Rect
+    lines: list[_TextLine]
+    images: list[tuple[fitz.Rect, bytes]] = field(default_factory=list)
+    tables: list[fitz.Rect] = field(default_factory=list)
 
 
 def _clean_extracted_text(page_txt: str) -> str:
+    # Une ligne faite d'un seul nombre peut être un choix (« A. » puis « 4 ») :
+    # les numéros de page sont retirés d'après leur place, voir _drop_page_furniture.
     page_txt = re.sub(r"(\w)-\n(\w)", r"\1\2", page_txt)
-    page_txt = re.sub(r"(?im)^\s*(page\s*)?\d+\s*(/\s*\d+)?\s*$", "", page_txt)
     page_txt = re.sub(r"\n{3,}", "\n\n", page_txt).strip()
     return page_txt
 
 
-def _vertical_bounds(page_height: float,
-                     header_ratio: float,
-                     footer_ratio: float) -> tuple[float, float]:
-    if page_height >= _FOOTER_BAND_Y0 and _HEADER_BAND_Y1 < _FOOTER_BAND_Y0:
-        top = min(max(_HEADER_BAND_Y1, 0.0), page_height)
-        bottom = min(max(_FOOTER_BAND_Y0, 0.0), page_height)
-    else:
-        top = page_height * header_ratio
-        bottom = page_height * (1.0 - footer_ratio)
-    if bottom <= top:
-        top, bottom = 0.0, page_height
-    return top, bottom
+def _rows(items: list, rect_of) -> list[list]:
+    """Regroupe par ligne visuelle, de haut en bas puis de gauche à droite."""
+    rows: list[list] = []
+    row_top = 0.0
+    for item in sorted(items, key=lambda it: (rect_of(it).y0, rect_of(it).x0)):
+        top = rect_of(item).y0
+        if not rows or top - row_top > _ROW_TOLERANCE:
+            rows.append([])
+            row_top = top
+        rows[-1].append(item)
+    return [sorted(row, key=lambda it: rect_of(it).x0) for row in rows]
 
 
-def _rect_within_vertical_bounds(rect: fitz.Rect, top: float, bottom: float) -> bool:
-    return rect.y0 >= top and rect.y1 <= bottom
+_PAGE_NUMBER_RE = re.compile(
+    r"^[\s|_–—-]*(page\s*)?(\d{1,4})(?:\s*(?:/|of|sur|de)\s*\d{1,4})?[\s|_–—-]*$", re.I
+)
+
+
+def _is_question_content(row_text: str) -> bool:
+    """Une ligne qui structure une question n'est jamais un en-tête."""
+    return bool(
+        _is_option(row_text)
+        or _ANSWER_LINE_RE.match(row_text)
+        or _EMBEDDED_Q_RE.match(row_text)
+        or re.match(r"\s*(?:HOTSPOT|DRAG\s*DROP)\b", row_text, re.I)
+        or row_text.rstrip().endswith("?")
+    )
+
+
+def _drop_page_furniture(
+    pages: list[_PageContent], header_ratio: float, footer_ratio: float
+) -> None:
+    """
+    Retire les en-têtes, pieds de page et numéros de page, et rien d'autre.
+
+    Les marges disent seulement où les chercher. Une ligne n'est retirée que si
+    elle revient à la même place d'une page à l'autre, ou si c'est un numéro de
+    page. Le reste est gardé : une question peut finir tout en haut ou tout en bas.
+    """
+    threshold = max(2, math.ceil(len(pages) * _FURNITURE_MIN_SHARE))
+
+    def text_of(row: list[_TextLine]) -> str:
+        return " ".join(line.text for line in row).strip()
+
+    # (page, bord, lignes de la marge du plus près du bord au plus loin, ligne suivante)
+    bands: list[tuple[int, str, list[list[_TextLine]], str]] = []
+    for index, page in enumerate(pages):
+        top = page.rect.y0 + page.rect.height * header_ratio
+        bottom = page.rect.y1 - page.rect.height * footer_ratio
+        rows = _rows(page.lines, lambda line: line.rect)
+        head = [r for r in rows if max(line.rect.y1 for line in r) <= top]
+        foot = [r for r in rows if min(line.rect.y0 for line in r) >= bottom]
+        body = rows[: len(rows) - len(foot)]
+        bands.append((index, "top", head, ""))
+        bands.append((index, "bottom", foot[::-1], text_of(body[-1]) if body else ""))
+
+    repeated: dict[tuple[str, str], list[tuple[int, float]]] = {}
+    number_offsets: Counter = Counter()
+    for index, edge, rows, _ in bands:
+        for row in rows:
+            text = text_of(row)
+            number = _PAGE_NUMBER_RE.match(text)
+            if number:
+                number_offsets[(edge, int(number.group(2)) - index)] += 1
+            elif not _is_question_content(text):
+                key = (edge, re.sub(r"\d+", "#", text.casefold()))
+                repeated.setdefault(key, []).append((index, row[0].rect.y0))
+
+    for index, edge, rows, beyond in bands:
+        dropped: list[_TextLine] = []
+        at_edge = True  # vrai tant que tout ce qui est plus près du bord est retiré
+        for position, row in enumerate(rows):
+            text = text_of(row)
+            number = _PAGE_NUMBER_RE.match(text)
+            if number:
+                offset = int(number.group(2)) - index
+                # Le nombre seul sous « D. » est le contenu de ce choix.
+                above = text_of(rows[position + 1]) if position + 1 < len(rows) else beyond
+                is_choice = edge == "bottom" and _BARE_OPT_RE.match(above)
+                drop = bool(number.group(1)) or (
+                    at_edge
+                    and not is_choice
+                    and (offset == 1 or number_offsets[(edge, offset)] >= threshold)
+                )
+            else:
+                key = (edge, re.sub(r"\d+", "#", text.casefold()))
+                same_place = {
+                    other
+                    for other, y0 in repeated.get(key, [])
+                    if abs(y0 - row[0].rect.y0) <= _ROW_TOLERANCE
+                }
+                drop = len(same_place) >= threshold
+            if drop:
+                dropped.extend(row)
+            else:
+                at_edge = False
+        if dropped:
+            ids = {id(line) for line in dropped}
+            pages[index].lines = [l for l in pages[index].lines if id(l) not in ids]
+
+
+def _covers_page(rect: fitz.Rect, page_rect: fitz.Rect) -> bool:
+    return (
+        rect.width >= page_rect.width * _BACKGROUND_MIN_SHARE
+        and rect.height >= page_rect.height * _BACKGROUND_MIN_SHARE
+    )
+
+
+def _drop_repeated_visuals(
+    pages: list[_PageContent], header_ratio: float, footer_ratio: float
+) -> None:
+    """Retire les fonds de page, et les logos et cadres répétés dans les marges."""
+    threshold = max(2, math.ceil(len(pages) * _FURNITURE_MIN_SHARE))
+
+    def touches_margin(rect: fitz.Rect, page: _PageContent) -> bool:
+        return (
+            rect.y0 < page.rect.y0 + page.rect.height * header_ratio
+            or rect.y1 > page.rect.y1 - page.rect.height * footer_ratio
+        )
+
+    images = Counter(
+        key for page in pages for key in {(_rect_key(r), digest) for r, digest in page.images}
+    )
+    tables = Counter(key for page in pages for key in {_rect_key(r) for r in page.tables})
+    for page in pages:
+        page.images = [
+            (rect, digest)
+            for rect, digest in page.images
+            if not (touches_margin(rect, page) and images[(_rect_key(rect), digest)] >= threshold)
+            and not _covers_page(rect, page.rect)
+        ]
+        page.tables = [
+            rect
+            for rect in page.tables
+            if not (touches_margin(rect, page) and tables[_rect_key(rect)] >= threshold)
+            and not _covers_page(rect, page.rect)
+        ]
+
+
+def _split_glued_markers(text: str) -> str:
+    """Remet « Answer: » et « NEW QUESTION n » au début de leur propre ligne."""
+    text = _GLUED_QUESTION_RE.sub("\n", text)
+    return _GLUED_ANSWER_RE.sub("\nAnswer: ", text)
 
 
 def _strip_explanation_sections(text: str) -> str:
-    question_start = re.compile(r'(?im)^\s*(NEW\s+QUESTION\s+\d+|QUESTION\s*\d+|\d+\s*[.)]\s+\S)')
-    explanation_marker = re.compile(r'(?i)\b(Explanation|Reference)\s*:?\b')
-    lines = text.splitlines()
-    filtered: list[str] = []
-    skipping = False
-    for line in lines:
-        if skipping and question_start.match(line):
-            skipping = False
-        if not skipping and explanation_marker.search(line):
-            skipping = True
-            continue
-        if not skipping:
-            filtered.append(line)
-    return "\n".join(filtered).strip()
+    """
+    Retire les sections « Explanation: » / « Reference: ».
+
+    Seul un titre en début de ligne ouvre une section : un choix qui contient
+    ces mots reste entier. Une section placée avant la réponse s'arrête au choix
+    suivant ou à la ligne « Answer: ».
+    """
+    text = _split_glued_markers(text)
+    labelled = _EMBEDDED_Q_RE.search(text)
+    question_start = _EMBEDDED_Q_RE if labelled else _NUMBERED_Q_RE
+    segments: list[list[str]] = [[]]
+    for line in text.splitlines():
+        if question_start.match(line):
+            segments.append([])
+        segments[-1].append(line)
+    kept = [line for segment in segments for line in _strip_segment_sections(segment)]
+    return "\n".join(kept).strip()
+
+
+def _strip_segment_sections(lines: list[str]) -> list[str]:
+    """Même travail pour les lignes d'une seule question."""
+    kept: list[str] = []
+    next_letter = "A"
+    answered = False
+    i = 0
+    while i < len(lines):
+        line = lines[i]
+        section = _SECTION_RE.match(line)
+        if section:
+            if answered:
+                break
+            resume = next(
+                (
+                    j for j in range(i + 1, len(lines))
+                    if _option_letter(lines[j]) == next_letter or _ANSWER_LINE_RE.match(lines[j])
+                ),
+                None,
+            )
+            is_reference = section.group(1).lower().startswith("reference")
+            has_colon = bool(section.group(2))
+            if resume is None:
+                if has_colon or i + 1 < len(lines):
+                    break
+            elif (is_reference and next_letter == "A") or (not has_colon and resume == i + 1):
+                pass  # texte de l'énoncé, ou fin d'un choix sur sa propre ligne
+            else:
+                i = resume
+                continue
+        letter = _option_letter(line)
+        if letter == next_letter:
+            next_letter = chr(ord(next_letter) + 1)
+        answered = answered or bool(_ANSWER_LINE_RE.match(line))
+        kept.append(line)
+        i += 1
+    return kept
 
 
 def _is_garbled_text(text: str) -> bool:
@@ -277,15 +469,12 @@ def _is_small_rect(rect: fitz.Rect) -> bool:
     return width * height < _MIN_IMAGE_AREA
 
 
-def _extract_tables_from_page(page: pdfplumber.page.Page, clip: fitz.Rect) -> list[fitz.Rect]:
+def _extract_tables_from_page(page: pdfplumber.page.Page) -> list[fitz.Rect]:
     tables: list[fitz.Rect] = []
     for table in page.find_tables():
         rect = fitz.Rect(*table.bbox)
-        if not rect.intersects(clip):
-            continue
-        if _is_small_rect(rect):
-            continue
-        tables.append(rect)
+        if not _is_small_rect(rect):
+            tables.append(rect)
     return tables
 
 
@@ -293,113 +482,68 @@ def _line_overlaps_tables(line_rect: fitz.Rect, table_rects: list[fitz.Rect]) ->
     return any(line_rect.intersects(table_rect) for table_rect in table_rects)
 
 
-def _extract_mixed_content(
-    page: fitz.Page,
-    clip: fitz.Rect,
-    tables: list[fitz.Rect],
-    top: float,
-    bottom: float,
-) -> str:
-    parts = []
-    items: list[tuple[float, float, str, object]] = []
-    seen_rects: set[tuple[int, int, int, int]] = set()
-    table_rects = tables
-
-    text_dict = page.get_text("dict", clip=clip)
-    for block in text_dict.get("blocks", []):
-        block_type = block.get("type", 0)
-        block_bbox = block.get("bbox")
-        if block_bbox is None:
-            continue
-        rect = fitz.Rect(*block_bbox)
-        if block_type == 0:
-            for line in block.get("lines", []):
-                line_bbox = line.get("bbox")
-                if line_bbox is None:
-                    continue
-                line_rect = fitz.Rect(*line_bbox)
-                if not _rect_within_vertical_bounds(line_rect, top, bottom):
-                    continue
-                if _line_overlaps_tables(line_rect, table_rects):
-                    continue
-                line_text = " ".join(
-                    span.get("text", "") for span in line.get("spans", [])
-                ).strip()
-                cleaned = _clean_extracted_text(line_text)
-                if cleaned:
-                    items.append((line_rect.y0, line_rect.x0, "text", cleaned))
-        elif block_type == 1:
-            key = _rect_key(rect)
-            if not _rect_within_vertical_bounds(rect, top, bottom):
-                continue
-            if key not in seen_rects and not _is_small_rect(rect):
-                seen_rects.add(key)
-                items.append((rect.y0, rect.x0, "image", rect))
-
-    for rect in tables:
-        key = _rect_key(rect)
-        if not _rect_within_vertical_bounds(rect, top, bottom):
-            continue
-        if key in seen_rects:
-            continue
-        if _is_small_rect(rect):
-            continue
-        seen_rects.add(key)
-        items.append((rect.y0, rect.x0, "image", rect))
-
-    for image in page.get_images(full=True):
-        xref = image[0]
-        rects = page.get_image_rects(xref)
-        for rect in rects:
-            if not rect.intersects(clip):
-                continue
-            key = _rect_key(rect)
-            if not _rect_within_vertical_bounds(rect, top, bottom):
-                continue
-            if key in seen_rects:
-                continue
-            if _is_small_rect(rect):
-                continue
-            seen_rects.add(key)
-            items.append((rect.y0, rect.x0, "image", rect))
-
-    items.sort(key=lambda item: (item[0], item[1]))
-    for _, _, kind, payload in items:
-        if kind == "text":
-            parts.append(payload)  # type: ignore[arg-type]
-        else:
-            visual = _extract_visual_block(page, payload)  # type: ignore[arg-type]
-            if visual:
-                parts.append(visual)
-    return "\n".join(parts).strip()
-
-
-def _extract_text_lines(
-    page: fitz.Page,
-    clip: fitz.Rect,
-    top: float,
-    bottom: float,
-) -> str:
-    items: list[tuple[float, float, str]] = []
-    text_dict = page.get_text("dict", clip=clip)
-    for block in text_dict.get("blocks", []):
+def _read_page(page: fitz.Page, with_images: bool) -> _PageContent:
+    """Lit toutes les lignes de texte de la page, et ses images si demandé."""
+    lines: list[_TextLine] = []
+    for block in page.get_text("dict", clip=page.rect).get("blocks", []):
         if block.get("type", 0) != 0:
             continue
         for line in block.get("lines", []):
-            line_bbox = line.get("bbox")
-            if line_bbox is None:
+            if line.get("bbox") is None:
                 continue
-            line_rect = fitz.Rect(*line_bbox)
-            if not _rect_within_vertical_bounds(line_rect, top, bottom):
-                continue
-            line_text = " ".join(
-                span.get("text", "") for span in line.get("spans", [])
-            ).strip()
-            cleaned = _clean_extracted_text(line_text)
+            text = " ".join(span.get("text", "") for span in line.get("spans", [])).strip()
+            cleaned = _clean_extracted_text(text)
             if cleaned:
-                items.append((line_rect.y0, line_rect.x0, cleaned))
-    items.sort(key=lambda item: (item[0], item[1]))
-    return "\n".join(item[2] for item in items).strip()
+                lines.append(_TextLine(fitz.Rect(*line["bbox"]), cleaned))
+    images = []
+    if with_images:
+        for info in page.get_image_info(hashes=True):
+            rect = fitz.Rect(*info["bbox"]) & page.rect
+            if not rect.is_empty and not _is_small_rect(rect):
+                images.append((rect, info["digest"]))
+    return _PageContent(rect=fitz.Rect(page.rect), lines=lines, images=images)
+
+
+def _render_page(page: fitz.Page, content: _PageContent) -> str:
+    """Texte de la page dans l'ordre de lecture, images et tableaux compris."""
+    items: list[tuple[fitz.Rect, str]] = [
+        (line.rect, line.text)
+        for line in content.lines
+        if not _line_overlaps_tables(line.rect, content.tables)
+    ]
+    seen_rects: set[tuple[int, int, int, int]] = set()
+    for rect in [rect for rect, _ in content.images] + content.tables:
+        if _rect_key(rect) in seen_rects:
+            continue
+        seen_rects.add(_rect_key(rect))
+        items.append((rect, ""))
+
+    parts = []
+    for row in _rows(items, lambda item: item[0]):
+        for rect, text in row:
+            part = text or _extract_visual_block(page, rect)
+            if part:
+                parts.append(part)
+    return "\n".join(parts).strip()
+
+
+def _ocr_page_content(text: str) -> _PageContent:
+    """
+    Page lue par OCR, sans positions : les trois premières et les trois
+    dernières lignes sont placées dans les marges, le reste au milieu.
+    """
+    texts = [line.strip() for line in text.splitlines() if line.strip()]
+    count = len(texts)
+    lines = []
+    for i, line in enumerate(texts):
+        if i < 3:
+            y = 30.0 * i
+        elif count - i <= 3:
+            y = 1000.0 - 30.0 * (count - i)
+        else:
+            y = 100.0 + 800.0 * i / count
+        lines.append(_TextLine(fitz.Rect(0, y, 100, y + 5), line))
+    return _PageContent(rect=fitz.Rect(0, 0, 100, 1000), lines=lines)
 
 
 def extract_text_from_pdf(pdf_path: str,
@@ -412,58 +556,49 @@ def extract_text_from_pdf(pdf_path: str,
     """
     Extrait le texte utile :
       - ignore la 1ère page (skip_first_page=True)
-      - supprime l'en-tête et le pied de page (10% haut/bas par défaut)
+      - retire les en-têtes, pieds de page et numéros de page. ``header_ratio`` et
+        ``footer_ratio`` disent dans quelle part de la page les chercher ; le reste
+        du texte de ces marges est gardé.
     """
-    text = ""
-
     if use_ocr:
-        images = convert_from_path(pdf_path)
-        if skip_first_page and images:
-            images = images[1:]
-        for img in images:
-            w, h = img.size
-            top, bottom = _vertical_bounds(h, header_ratio, footer_ratio)
-            top = int(top)
-            bottom = int(bottom)
-            if bottom <= top:
-                top, bottom = 0, h
-            cropped = img.crop((0, top, w, bottom))
-            txt = pytesseract.image_to_string(cropped, lang="fra+eng")
-            text += txt + "\n"
-        return _strip_explanation_sections(text)
-
-    plumber_doc = None
-    if detect_visuals and detect_tables:
-        plumber_doc = pdfplumber.open(pdf_path)
+        contents = [
+            _ocr_page_content(
+                _clean_extracted_text(pytesseract.image_to_string(img, lang="fra+eng"))
+            )
+            for img in convert_from_path(pdf_path)
+        ]
+        _drop_page_furniture(contents, header_ratio, footer_ratio)
+        texts = [
+            "\n".join(line.text for line in content.lines)
+            for content in contents[1 if skip_first_page else 0:]
+        ]
+        return _strip_explanation_sections("\n".join(texts))
 
     # Extraction native via PyMuPDF
+    texts = []
     with fitz.open(pdf_path) as doc:
-        start_idx = 1 if (skip_first_page and doc.page_count > 0) else 0
+        start_idx = 1 if skip_first_page else 0
+        contents = [_read_page(page, detect_visuals) for page in doc]
+        if detect_visuals and detect_tables:
+            with pdfplumber.open(pdf_path) as plumber_doc:
+                for i in range(start_idx, doc.page_count):
+                    contents[i].tables = _extract_tables_from_page(plumber_doc.pages[i])
+        _drop_page_furniture(contents, header_ratio, footer_ratio)
+        _drop_repeated_visuals(contents, header_ratio, footer_ratio)
+
         for i in range(start_idx, doc.page_count):
             page = doc[i]
-            h = page.rect.height
-            top_cut, bottom_cut = _vertical_bounds(h, header_ratio, footer_ratio)
-
-            clip = fitz.Rect(0, top_cut, page.rect.width, bottom_cut)
-            table_items = []
-            if detect_visuals and plumber_doc is not None:
-                table_items = _extract_tables_from_page(plumber_doc.pages[i], clip)
-            if detect_visuals:
-                page_txt = _extract_mixed_content(page, clip, table_items, top_cut, bottom_cut)
-            else:
-                page_txt = _extract_text_lines(page, clip, top_cut, bottom_cut)
+            page_txt = _render_page(page, contents[i])
 
             if _is_garbled_text(page_txt):
-                ocr_txt = _extract_page_ocr_text(page, clip)
-                page_txt = _clean_extracted_text(ocr_txt)
+                ys = [y for line in contents[i].lines for y in (line.rect.y0, line.rect.y1)]
+                clip = fitz.Rect(page.rect.x0, min(ys), page.rect.x1, max(ys)) if ys else page.rect
+                page_txt = _clean_extracted_text(_extract_page_ocr_text(page, clip & page.rect))
 
             if page_txt:
-                text += page_txt + "\n"
+                texts.append(page_txt)
 
-    if plumber_doc is not None:
-        plumber_doc.close()
-
-    return _strip_explanation_sections(text)
+    return _strip_explanation_sections("\n".join(texts))
 
 # --------------------------- Parsing des questions ---------------------------
 
@@ -472,9 +607,79 @@ def extract_text_from_pdf(pdf_path: str,
 _NEWQ_RE = re.compile(r'(?im)^\s*NEW\s+QUESTION\s+(\d+)\b')  # ancre prioritaire
 _QUESTION_RE = re.compile(r'(?im)^\s*QUESTION\s*\d+\b')
 _NUMBERED_Q_RE = re.compile(r'(?m)^\s*\d+\s*[.)]\s+\S')
-_OPT_RE  = re.compile(r'^\s*([A-Oa-o])[\.\)]\s*(.+)$')        # A. / B) / c. ...
-_ANS_RE  = re.compile(r'(?im)^\s*Answer\s*:\s*(.+)$')
+# A. / B) / c. ... ; « e.g. » et « i.e. » en début de ligne ne sont pas des choix
+_OPT_RE  = re.compile(r'^\s*(?!e\.\s?g\.|i\.\s?e\.)([A-Oa-o])[.)]\s*(.+)$')
+_BARE_OPT_RE = re.compile(r'^\s*([A-O])[.)]\s*$')            # « A. » seul, texte à la ligne suivante
 _EMBEDDED_Q_RE = re.compile(r'(?im)^\s*(?:NEW\s+QUESTION\s+\d+|QUESTION\s*\d+)\b')
+
+# « B », « BD », « B, D », « B and D »
+_LETTERS = r'[A-O](?:[ \t]*(?:[,;/&]|[aA][nN][dD]\b)?[ \t]*[A-O])*'
+_ANSWER_LINE_RE = re.compile(r'^\s*(?:Correct\s+)?Answers?\s*:\s*(.*)$', re.I)
+_ANSWER_LETTERS_RE = re.compile(rf'^\(?({_LETTERS})(?![A-Za-z0-9])')
+_ANSWER_ONLY_LETTERS_RE = re.compile(rf'^\(?({_LETTERS})\)?\.?$', re.I)
+_ANSWER_TF_RE = re.compile(r'^(True|False)\b', re.I)
+# « Answer: BD » collé derrière un autre texte. La valeur doit être une vraie
+# réponse, pour ne pas couper une phrase qui contient « Answer: ».
+_GLUED_ANSWER_RE = re.compile(
+    rf'(?<=\S)(?<!Correct)(?<!CORRECT)[ \t]*(?:(?:Correct|CORRECT)[ \t]+)?(?:Answer|ANSWER)s?[ \t]*:[ \t]*'
+    rf'(?=(?:{_LETTERS}|True|False|TRUE|FALSE)[ \t]*\.?[ \t]*(?:$|(?:Explanation|Reference)s?\b))',
+    re.M,
+)
+_GLUED_QUESTION_RE = re.compile(r'(?<=\S)[ \t]*(?=\bNEW QUESTION \d+\b)')
+_SECTION_RE = re.compile(
+    r'^\s*(Explanations?(?:\s*/\s*References?)?|References?)\s*(?:(:)|$)', re.I
+)
+
+
+def _is_option(line: str) -> bool:
+    return bool(_OPT_RE.match(line) or _BARE_OPT_RE.match(line))
+
+
+def _option_letter(line: str) -> str | None:
+    match = _OPT_RE.match(line) or _BARE_OPT_RE.match(line)
+    return match.group(1).upper() if match else None
+
+
+def _parse_answer(raw: str) -> set[str]:
+    """« B, D » -> {B, D} ; « B. Because dogs... » -> {B} ; « True » -> {TRUE}."""
+    raw = raw.strip()
+    match = _ANSWER_TF_RE.match(raw)
+    if match:
+        return {match.group(1).upper()}
+    match = _ANSWER_LETTERS_RE.match(raw) or _ANSWER_ONLY_LETTERS_RE.match(raw)
+    if not match:
+        return set()
+    return set(re.sub(r'(?i)and|[^A-O]', '', match.group(1)).upper())
+
+
+def _take_answer(lines: list[str]) -> tuple[set[str], list[str], bool, list[str]]:
+    """
+    Sort la réponse des lignes d'une question.
+
+    Renvoie (bonnes lettres, lignes de la question, réponse avant les choix,
+    lignes d'une autre question). Ce qui suit la réponse est de l'explication et
+    n'est pas gardé, sauf si c'est une question entière dont le titre manque.
+    """
+    index = next((i for i, l in enumerate(lines) if _ANSWER_LINE_RE.match(l)), None)
+    if index is None:
+        return set(), lines, False, []
+    raw = _ANSWER_LINE_RE.match(lines[index]).group(1).strip()
+    after = [l for l in lines[index + 1:] if l.strip()]
+    # Valeur placée ou continuée sur la ligne suivante
+    while after and (not raw or raw.endswith(",")):
+        following = after[0].strip()
+        if not (_ANSWER_ONLY_LETTERS_RE.match(following) or _ANSWER_TF_RE.match(following)):
+            break
+        raw = f"{raw} {after.pop(0).strip()}".strip()
+    before = [l for l in lines[:index] if l.strip()]
+    if any(_is_option(l) for l in before):
+        letters = {_option_letter(l) for l in after}
+        untitled = {"A", "B"} <= letters and any(_ANSWER_LINE_RE.match(l) for l in after)
+        return _parse_answer(raw), before, False, after if untitled else []
+    if any(_is_option(l) for l in after):
+        rest = [l for l in after if not _ANSWER_LINE_RE.match(l)]
+        return _parse_answer(raw), before + rest, True, []
+    return _parse_answer(raw), before or after, False, []
 
 
 def analyze_question_markers(text: str) -> dict:
@@ -509,29 +714,15 @@ def _split_blocks(text: str) -> list[tuple[str, str]]:
             blocks.append((num.strip(), blk.strip()))
     else:
         # 2) Repli (legacy)
-        raw_blocks = re.split(r'(?:^|\n)(?:QUESTION\s*\d+|\d+\.)\s*', text, flags=re.I)
+        # Avec des titres « QUESTION n », une liste « 1. 2. 3. » fait partie de la
+        # question ; et « 10.0.0.1 » n'est jamais un numéro de question.
+        marker = r'\s*QUESTION\s*\d+' if _QUESTION_RE.search(text) else r'\d+\.(?!\d)'
+        raw_blocks = re.split(rf'(?:^|\n)(?:{marker})\s*', text, flags=re.I)
         for blk in raw_blocks:
             blk = (blk or "").strip()
             if blk:
                 blocks.append((None, blk))
     return blocks
-
-def _strip_after_explanation(block: str) -> str:
-    """
-    Coupe tout ce qui suit 'Explanation' ou 'Reference' (souvent du bruit dans les dumps).
-    """
-    lines = [l for l in block.splitlines()]
-    cut_idx = None
-    for i, l in enumerate(lines):
-        if re.search(r'(?i)\b(Explanation|Reference)\s*:', l) or re.match(
-            r'(?i)^\s*(Explanation|Reference)\b', l
-        ):
-            cut_idx = i
-            break
-    if cut_idx is not None:
-        lines = lines[:cut_idx]
-    return "\n".join(lines).strip()
-
 
 def _split_embedded_blocks(block: str) -> list[str]:
     matches = list(_EMBEDDED_Q_RE.finditer(block))
@@ -584,37 +775,40 @@ def detect_questions(text: str, module_id: int, analysis: Optional[dict] = None)
     Parse le texte en questions/réponses.
     Priorités :
       - segmentation par 'NEW QUESTION X'
-      - coupe 'Explanation' / 'Reference'
+      - retire les sections 'Explanation' / 'Reference'
       - RÈGLE SPÉCIALE : HOTSPOT / DRAG DROP
           * nature = matching (4) / drag-n-drop (5)
           * importées SANS réponses (on ignore A./B./... et 'Answer:')
       - Pour les autres questions : au moins 2 réponses
+    Une question anormale va dans ``set_aside`` avec ses raisons, jamais dans
+    ``questions``.
     """
     questions = []
-    dropped_too_many_answers = 0
-    dropped_no_answers = 0
+    set_aside = []
+    text = _strip_explanation_sections(text)
     if analysis is None:
         analysis = analyze_question_markers(text)
+
+    def add(question: dict, parsing_issues: list[str]) -> None:
+        reasons = parsing_issues + find_question_issues(question)
+        if reasons:
+            set_aside.append({"question": question, "reasons": reasons})
+        else:
+            questions.append(question)
 
     for qnum, raw_block in _split_blocks(text):
         for embedded_block in _split_embedded_blocks(raw_block):
             block = _strip_leading_marker(embedded_block)
-            block = _strip_after_explanation(block)
 
-            # Extrait la/les réponses correctes (Answer: ...)
-            correct_tokens = set()
-            m_ans = _ANS_RE.search(block)
-            if m_ans:
-                ans_raw = m_ans.group(1)
-                correct_tokens = {
-                    tok.strip().upper()
-                    for tok in re.findall(r'[A-O]|True|False', ans_raw, re.I)
-                }
-            # Retire la ligne "Answer: ..." du bloc
-            block = _ANS_RE.sub("", block).strip()
-
-            # Lignes utiles
-            lines = [l.rstrip() for l in block.splitlines() if l.strip()]
+            # Sort la/les réponses correctes (Answer: ...) et garde les lignes utiles
+            correct_tokens, lines, answer_first, untitled = _take_answer(block.splitlines())
+            if untitled:
+                set_aside.append({
+                    "question": {"text": "\n".join(untitled), "answers": []},
+                    "reasons": ["question sans titre, trouvée après la réponse d'une autre"],
+                })
+            lines = [l.rstrip() for l in lines if l.strip()]
+            issues = ["la réponse est écrite avant les choix"] if answer_first else []
             if not lines:
                 continue
 
@@ -637,7 +831,7 @@ def detect_questions(text: str, module_id: int, analysis: Optional[dict] = None)
             # Cherche le premier choix A./B)/... pour borner l'énoncé
             first_opt_idx = None
             for i, l in enumerate(lines):
-                if _OPT_RE.match(l):
+                if _is_option(l):
                     first_opt_idx = i
                     break
 
@@ -651,14 +845,14 @@ def detect_questions(text: str, module_id: int, analysis: Optional[dict] = None)
                 question_text = " ".join(core_lines).strip()
                 if not question_text:
                     continue
-                questions.append({
+                add({
                     "context": "",
                     "text": question_text,
                     "scenario": "no",
                     "level": "medium",
                     "nature": special_nature,  # 'matching' ou 'drag-n-drop'
                     "answers": []              # toujours vide
-                })
+                }, [])
                 continue
 
             # --------- cas "classiques" (QCM / True-False) ----------
@@ -681,64 +875,53 @@ def detect_questions(text: str, module_id: int, analysis: Optional[dict] = None)
             else:
                 # Énoncé
                 question_text = " ".join(lines[:first_opt_idx]).strip()
-                if not question_text:
-                    question_text = " ".join(lines).strip()
-
-                # Réponses multi-lignes
-                cur_letter = None
-                cur_text_parts = []
-
-                def flush_current():
-                    nonlocal answers, cur_letter, cur_text_parts
-                    if cur_letter is None:
-                        return
-                    txt = " ".join(t.strip() for t in cur_text_parts).strip()
-                    if not txt:
-                        return
-                    clean = txt.replace("*", "").replace("(Correct)", "").strip()
-                    isok = 1 if cur_letter in correct_tokens else 0
-                    answers.append({"value": clean[:700], "target": None, "isok": isok})
-                    cur_letter, cur_text_parts = None, []
-
+                # Réponses multi-lignes : [lettre, morceaux de texte]
+                choices: list[tuple[str, list[str]]] = []
                 for l in lines[first_opt_idx:]:
-                    m = _OPT_RE.match(l)
-                    if m:
-                        flush_current()
-                        cur_letter = m.group(1).upper()
-                        first_text = m.group(2).strip()
-                        cur_text_parts = [first_text]
+                    letter = _option_letter(l)
+                    if letter:
+                        m = _OPT_RE.match(l)
+                        choices.append((letter, [m.group(2).strip()] if m else []))
                     else:
-                        if cur_letter is not None:
-                            cur_text_parts.append(l.strip())
-                flush_current()
+                        choices[-1][1].append(l.strip())
 
-            if not question_text:
-                continue
+                for letter, parts in choices:
+                    value = " ".join(parts).replace("*", "").replace("(Correct)", "").strip()
+                    if value:
+                        answers.append({
+                            "value": value,
+                            "target": None,
+                            "isok": 1 if letter in correct_tokens else 0,
+                        })
+                    else:
+                        issues.append(f"choix {letter} vide")
+
+                # Lettres manquantes ou en double : choix perdus, ou de deux questions
+                letters = [letter for letter, _ in choices]
+                if sorted(letters) != [chr(ord("A") + i) for i in range(len(letters))]:
+                    issues.append(f"suite des choix anormale : {', '.join(letters)}")
+                unknown = sorted(correct_tokens - set(letters))
+                if unknown:
+                    issues.append(f"bonne réponse sans choix correspondant : {', '.join(unknown)}")
 
             if nature == "qcm" and _is_mastered_not_mastered(answers):
                 nature = "drag-n-drop"
                 answers = []
+                issues = []
 
-            if nature == "qcm" and len(answers) > 6:
-                dropped_too_many_answers += 1
-                continue
-
-            if nature == "qcm" and not answers:
-                dropped_no_answers += 1
-                continue
-
-            questions.append({
+            add({
                 "context": "",
                 "text": question_text,
                 "scenario": "no",
                 "level": "medium",
                 "nature": nature,
                 "answers": answers
-            })
+            }, issues)
 
     extracted_count = len(questions)
-    expected_count = analysis.get("total_expected") or extracted_count
-    gap = expected_count - extracted_count
+    expected_count = analysis.get("total_expected") or extracted_count + len(set_aside)
+    # Une question mise de côté est signalée : elle ne compte pas comme perdue.
+    gap = expected_count - extracted_count - len(set_aside)
     report = {
         "expected_questions": expected_count,
         "extracted_questions": extracted_count,
@@ -746,11 +929,15 @@ def detect_questions(text: str, module_id: int, analysis: Optional[dict] = None)
         "method": analysis.get("method"),
         "marker_counts": analysis.get("counts", {}),
         "questions_without_answers": sum(1 for q in questions if not q.get("answers")),
-        "dropped_too_many_answers": dropped_too_many_answers,
-        "dropped_no_answers": dropped_no_answers,
+        "set_aside_questions": len(set_aside),
     }
 
-    return {"module_id": module_id, "questions": questions, "analysis": report}
+    return {
+        "module_id": module_id,
+        "questions": questions,
+        "set_aside": set_aside,
+        "analysis": report,
+    }
 
 # ---------------------- Routes optionnelles (Blueprint) ----------------------
 
@@ -810,11 +997,13 @@ def import_questions_route():
     q_imported = 0
     q_skipped = 0
     a_imported = 0
+    accepted, rejected = split_questions(data.get("questions", []))
+    set_aside = data.get("set_aside", []) + rejected
 
     conn = db_conn()
     try:
         cur = conn.cursor()
-        for q in data.get("questions", []):
+        for q in accepted:
             q_text = (q.get("text") or "").strip()
             q_text = _normalize_html_quotes(q_text)
             q_level = int(q.get("level") or 1)
@@ -876,11 +1065,7 @@ def import_questions_route():
                 if not raw_val:
                     continue
 
-                answer_data = {
-                    k: v for k, v in ans.items() if k not in ("isok", "value", "text")
-                }
-                answer_data["value"] = raw_val
-                a_json = json.dumps(answer_data, ensure_ascii=False)[:700]
+                a_json = encode_answer({**ans, "value": raw_val})
                 isok = 1 if int(ans.get("isok") or 0) == 1 else 0
 
                 cur.execute("INSERT INTO answers (text) VALUES (%s)", (a_json,))
@@ -911,5 +1096,7 @@ def import_questions_route():
             "imported_questions": q_imported,
             "skipped_questions": q_skipped,
             "imported_answers": a_imported,
+            "set_aside_questions": len(set_aside),
+            "set_aside": set_aside,
         }
     )

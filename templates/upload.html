@@ -823,6 +823,7 @@
             metrics.innerHTML = `
                 <span>Attendu: <span class="report-highlight">${analysis.expected_questions}</span></span>
                 <span>Extrait: <span class="report-highlight">${analysis.extracted_questions}</span></span>
+                <span>Mises de côté: <span class="report-highlight">${analysis.set_aside_questions ?? 0}</span></span>
                 <span>Écart: <span class="report-highlight">${analysis.gap}</span></span>
                 <span>Méthode: ${analysis.method || '—'}</span>
                 <span>Sans réponses: ${analysis.questions_without_answers}</span>
@@ -833,6 +834,23 @@
             const counts = analysis.marker_counts || {};
             markers.textContent = `Marqueurs: NEW QUESTION=${counts.new_question ?? 0}, QUESTION=${counts.question_label ?? 0}, Numérotés=${counts.numbered ?? 0}`;
             card.appendChild(markers);
+
+            const setAside = file.json_data.set_aside || [];
+            if (setAside.length) {
+                const details = document.createElement("details");
+                const summary = document.createElement("summary");
+                summary.textContent = `${setAside.length} question(s) mise(s) de côté : à relire, elles ne seront pas importées`;
+                details.appendChild(summary);
+                const list = document.createElement("ul");
+                setAside.forEach(item => {
+                    const li = document.createElement("li");
+                    const text = item.question?.text || "(sans énoncé)";
+                    li.textContent = `${text.slice(0, 160)} — ${item.reasons.join(" ; ")}`;
+                    list.appendChild(li);
+                });
+                details.appendChild(list);
+                card.appendChild(details);
+            }
 
             reportPreview.appendChild(card);
         });
@@ -898,7 +916,11 @@
             const res = await fetch(apiBase + "import-questions", { method: "POST", body: formData });
             const data = await res.json();
             if (data.status === "ok") {
-                alert(`✅ Import terminé : ${data.imported_questions} questions, ${data.imported_answers} réponses`);
+                const files = [...new Set((data.set_aside || []).map(item => item.file).filter(Boolean))];
+                const setAsideNote = data.set_aside_questions
+                    ? `\n${data.set_aside_questions} question(s) mise(s) de côté, à relire dans uploads/ :\n${files.join("\n")}`
+                    : "";
+                alert(`✅ Import terminé : ${data.imported_questions} questions, ${data.imported_answers} réponses${setAsideNote}`);
             } else {
                 alert("❌ Erreur import : " + (data.message || "échec"));
             }
