@@ -16,6 +16,7 @@ from openai_api import (
 )
 from config import DISTRIBUTION, API_REQUEST_DELAY
 import db
+from question_checks import split_questions
 
 import fitz  # PyMuPDF
 
@@ -373,6 +374,52 @@ def _render_question_lines(question: dict, idx: int, max_width: float, *, fontsi
 
     return lines
 
+# -------------------- Contrôle avant insertion --------------------
+
+
+def _insert_checked_questions(module_id: int, data: dict, filename: str | None) -> dict:
+    """
+    Insère les questions normales et renvoie les statistiques, avec la liste des
+    questions mises de côté. Celles-ci sont gardées entières dans un fichier de
+    ``uploads/set_aside`` : le PDF, une fois importé, n'est plus relu.
+    """
+    accepted, rejected = split_questions(data.get("questions", []))
+    for question in accepted:
+        question.setdefault("src_file", filename)
+    set_aside = data.get("set_aside", []) + rejected
+
+    # Écrit avant l'insertion : si le disque est plein, rien n'est importé à moitié.
+    saved_as = None
+    if set_aside:
+        stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+        stem = secure_filename(Path(filename or "").stem) or "session"
+        saved_as = f"set_aside/{stem}-{stamp}-{uuid.uuid4().hex[:6]}.json"
+        target = UPLOAD_DIR / saved_as
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(
+            json.dumps(
+                {"filename": filename, "module_id": module_id, "set_aside": set_aside},
+                ensure_ascii=False,
+                indent=2,
+            ),
+            encoding="utf-8",
+        )
+
+    stats = db.insert_questions(module_id, {"questions": accepted}, "no")
+    return {
+        **stats,
+        "set_aside_questions": len(set_aside),
+        "set_aside": [
+            {
+                "filename": filename,
+                "text": str(item["question"].get("text") or "")[:200],
+                "reasons": item["reasons"],
+                "file": saved_as,
+            }
+            for item in set_aside
+        ],
+    }
+
 # -------------------- APIs dropdown (schéma: provs, courses.prov, modules.course) --------------------
 
 @pdf_bp.route("/api/providers")
@@ -729,6 +776,8 @@ def api_mcp_import_local():
             "skipped_questions": 0,
             "imported_answers": 0,
             "reused_answers": 0,
+            "set_aside_questions": 0,
+            "set_aside": [],
             "files": [],
             "skipped_files": 0,
             "already_imported_files": [],
@@ -764,18 +813,17 @@ def api_mcp_import_local():
                 detect_visuals=True,
             )
             data = detect_questions(text, module_id)
-            for q in data.get("questions", []):
-                q.setdefault("src_file", filename)
-            stats = db.insert_questions(module_id, data, "no")
+            stats = _insert_checked_questions(module_id, data, filename)
             totals["files"].append(
                 {
                     "filename": filename,
                     "imported_questions": stats.get("imported_questions", 0),
                     "skipped_questions": stats.get("skipped_questions", 0),
+                    "set_aside_questions": stats["set_aside_questions"],
                 }
             )
-            for key in ("imported_questions", "skipped_questions", "imported_answers", "reused_answers"):
-                totals[key] += stats.get(key, 0)
+            for key, value in stats.items():
+                totals[key] += value
             _record_file_imported(filename, module_id)
 
         return jsonify(
@@ -1169,6 +1217,8 @@ def import_questions():
                 "skipped_questions": 0,
                 "imported_answers": 0,
                 "reused_answers": 0,
+                "set_aside_questions": 0,
+                "set_aside": [],
                 "skipped_files": 0,
                 "already_imported_files": [],
             }
@@ -1181,13 +1231,9 @@ def import_questions():
                     totals["skipped_files"] += 1
                     totals["already_imported_files"].append(filename)
                     continue
-                for q in json_data.get("questions", []):
-                    q.setdefault("src_file", filename)
-                stats = db.insert_questions(module_id, json_data, "no")
-                for key in totals:
-                    if key in ("skipped_files", "already_imported_files"):
-                        continue
-                    totals[key] += stats.get(key, 0)
+                stats = _insert_checked_questions(module_id, json_data, filename)
+                for key, value in stats.items():
+                    totals[key] += value
                 _record_file_imported(filename, module_id)
             return jsonify({"status": "ok", **totals})
         else:
@@ -1195,9 +1241,7 @@ def import_questions():
             filename = data.get("filename")
             if filename and _is_file_imported(filename):
                 return jsonify({"status": "error", "message": "Fichier déjà importé"}), 400
-            for q in questions:
-                q.setdefault("src_file", filename)
-            stats = db.insert_questions(module_id, {"questions": questions}, "no")
+            stats = _insert_checked_questions(module_id, {"questions": questions}, filename)
             if filename:
                 _record_file_imported(filename, module_id)
             return jsonify({"status": "ok", **stats})

@@ -15,8 +15,23 @@ Cette étape expose un endpoint MCP pour importer automatiquement des questions 
     - si `module_id` est absent, l’endpoint cherche un module avec `modules.code_cert = code_cert`.
     - si `code_cert` est absent mais `cert_id` fourni, il est dérivé depuis `courses.code_cert_key` (fallback sur un `modules.code_cert`).
   - Import :
-    - extraction PDF → détection des questions → insertion en DB.
+    - extraction PDF → détection des questions → contrôle → insertion en DB.
   - Retour : métriques globales + métriques par fichier.
+
+## Contrôle avant insertion
+
+Une question douteuse n'est pas insérée : elle est mise de côté. C'est le cas quand :
+
+- le nombre de choix est anormal (moins de 2, plus de 6, ou autre que 2 pour un vrai/faux) ;
+- une lettre manque ou revient deux fois dans la suite A, B, C… ;
+- aucune bonne réponse n'est indiquée, ou elle désigne un choix qui n'existe pas ;
+- l'énoncé est absent, ou la réponse est écrite avant les choix ;
+- le texte contient « Answer: » ou une adresse web (sauf les adresses d'exemple, comme `example.com`) ;
+- un choix est trop long pour la colonne `answers.text` (700 caractères, JSON compris).
+
+La réponse contient `set_aside_questions` (le nombre) et `set_aside` : pour chaque question,
+le début du texte, les raisons et `file`, le fichier de `uploads/set_aside/` qui la garde entière.
+Pour la récupérer : ouvrir ce fichier, corriger la question, puis l'ajouter avec l'éditeur de questions.
 
 ## Recherche automatique via `code_cert`
 
