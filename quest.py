@@ -1,7 +1,12 @@
 from flask import Blueprint, render_template, request, jsonify
 import mysql.connector
-import json
 from config import DB_CONFIG
+from question_checks import (
+    answer_value,
+    encode_answer,
+    find_oversized_answers,
+    oversized_message,
+)
 
 quest_bp = Blueprint('quest', __name__)
 
@@ -45,6 +50,10 @@ def api_questions():
     question = data.get('question')
     if not module_id or not question:
         return jsonify({'error': 'module_id and question are required'}), 400
+
+    oversized = find_oversized_answers(question)
+    if oversized:
+        return jsonify({'error': oversized_message(oversized)}), 400
 
     scenario = question.get('scenario', 'no')
     ty_mapping = {'no':1, 'scenario':2, 'scenario-illustrated':3}
@@ -103,13 +112,10 @@ def api_questions():
 
         # Réponses stockées en JSON + liaisons quest_ans
         for ans in question.get('answers', []):
-            raw_val = (ans.get('value') or ans.get('text') or '').strip()
-            if not raw_val:
+            if not answer_value(ans):
                 continue
 
-            answer_data = {k: v for k, v in ans.items() if k not in ('isok', 'value', 'text')}
-            answer_data['value'] = raw_val
-            a_json = json.dumps(answer_data, ensure_ascii=False)[:700]
+            a_json = encode_answer(ans)
             isok = 1 if int(ans.get('isok') or 0) == 1 else 0
 
             # Insert ou réutilise answer

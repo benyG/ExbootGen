@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import json
 import re
-from typing import Any
+from typing import Any, Iterable
 
 # Taille de la colonne ``answers.text``, qui contient le JSON d'une réponse.
 ANSWER_JSON_MAX = 700
@@ -40,16 +40,35 @@ def encode_answer(answer: dict) -> str:
     return json.dumps(data, ensure_ascii=False)
 
 
+class AnswerTooLongError(ValueError):
+    """Un choix ne tient pas dans ``answers.text`` : rien n'a été écrit."""
+
+
+def oversized_reasons(encoded_answers: Iterable[str | None]) -> list[str]:
+    """
+    Signale les JSON trop longs pour la colonne, avec le rang du choix.
+    ``None`` tient la place d'un choix vide, qui n'est pas enregistré.
+    """
+    return [
+        f"choix {position} trop long"
+        f" ({len(encoded)} caractères une fois enregistré, maximum {ANSWER_JSON_MAX})"
+        for position, encoded in enumerate(encoded_answers, start=1)
+        if encoded is not None and len(encoded) > ANSWER_JSON_MAX
+    ]
+
+
+def oversized_message(reasons: list[str]) -> str:
+    """Message pour la personne qui enregistre une question."""
+    text = " ; ".join(reasons)
+    return f"{text[0].upper()}{text[1:]}. Rien n'a été enregistré : raccourcissez puis réessayez."
+
+
 def find_oversized_answers(question: dict) -> list[str]:
-    """Signale les choix dont le JSON ne tient pas dans la colonne."""
-    reasons = []
-    for position, answer in enumerate(question.get("answers") or [], start=1):
-        size = len(encode_answer(answer))
-        if answer_value(answer) and size > ANSWER_JSON_MAX:
-            reasons.append(
-                f"choix {position} trop long ({size} caractères, maximum {ANSWER_JSON_MAX})"
-            )
-    return reasons
+    """Signale les choix d'une question dont le JSON ne tient pas dans la colonne."""
+    return oversized_reasons(
+        encode_answer(answer) if answer_value(answer) else None
+        for answer in question.get("answers") or []
+    )
 
 
 def _is_correct(answer: dict) -> bool:

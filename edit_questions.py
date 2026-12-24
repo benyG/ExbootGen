@@ -20,6 +20,7 @@ except ImportError:  # pragma: no cover - optional dependency
     _PHASH_AVAILABLE = False
 
 from config import DB_CONFIG, GCS_BUCKET_NAME, GCS_UPLOAD_FOLDER
+from question_checks import oversized_message, oversized_reasons
 
 logger = logging.getLogger(__name__)
 
@@ -535,6 +536,19 @@ def api_duplicate_verify():
     return jsonify({'groups': results_groups, 'total': total_items})
 
 
+def encode_editor_answer(answer: dict) -> str | None:
+    """JSON à enregistrer pour un choix de l'éditeur ; ``None`` si le choix est vide."""
+    value = (answer.get('value') or '').strip()
+    if not value:
+        return None
+    meta = answer.get('meta') or {}
+    if not isinstance(meta, dict):
+        meta = {}
+    answer_data = {k: v for k, v in meta.items() if k != 'value'}
+    answer_data['value'] = value
+    return json.dumps(answer_data, ensure_ascii=False)
+
+
 @edit_question_bp.route('/api/questions', methods=['POST'])
 def api_create_question():
     payload = request.get_json() or {}
@@ -556,19 +570,15 @@ def api_create_question():
     if nature not in {1, 2, 3, 4, 5}:
         return jsonify({'error': 'Le type de question est invalide'}), 400
 
-    sanitized_answers = []
-    for answer in answers:
-        value = (answer.get('value') or '').strip()
-        if not value:
-            continue
-        meta = answer.get('meta') or {}
-        if not isinstance(meta, dict):
-            meta = {}
-        sanitized_answers.append({
-            'value': value,
-            'meta': meta,
-            'isok': 1 if int(answer.get('isok') or 0) == 1 else 0,
-        })
+    encoded_answers = [encode_editor_answer(answer) for answer in answers]
+    oversized = oversized_reasons(encoded_answers)
+    if oversized:
+        return jsonify({'error': oversized_message(oversized)}), 400
+    sanitized_answers = [
+        {'json': encoded, 'isok': 1 if int(answer.get('isok') or 0) == 1 else 0}
+        for answer, encoded in zip(answers, encoded_answers)
+        if encoded is not None
+    ]
 
     if not sanitized_answers:
         return jsonify({'error': 'Au moins une réponse est requise'}), 400
@@ -614,9 +624,7 @@ def api_create_question():
         question_id = cur.lastrowid
 
         for answer in sanitized_answers:
-            answer_data = {k: v for k, v in (answer.get('meta') or {}).items() if k != 'value'}
-            answer_data['value'] = answer['value']
-            answer_json = json.dumps(answer_data, ensure_ascii=False)[:700]
+            answer_json = answer['json']
             isok = answer['isok']
 
             try:
@@ -725,6 +733,11 @@ def api_update_question(question_id: int):
     if not text:
         return jsonify({'error': 'Le texte de la question est requis'}), 400
 
+    encoded_answers = [encode_editor_answer(answer) for answer in answers]
+    oversized = oversized_reasons(encoded_answers)
+    if oversized:
+        return jsonify({'error': oversized_message(oversized)}), 400
+
     db = get_db()
     cur = db.cursor()
     cur.execute(
@@ -809,17 +822,9 @@ def api_update_question(question_id: int):
         )
         cur.execute("DELETE FROM quest_ans WHERE question = %s", (question_id,))
 
-        for answer in answers:
-            value = (answer.get('value') or '').strip()
-            if not value:
+        for answer, answer_json in zip(answers, encoded_answers):
+            if answer_json is None:
                 continue
-
-            meta = answer.get('meta') or {}
-            if not isinstance(meta, dict):
-                meta = {}
-            answer_data = {k: v for k, v in meta.items() if k != 'value'}
-            answer_data['value'] = value
-            answer_json = json.dumps(answer_data, ensure_ascii=False)[:700]
             isok = 1 if int(answer.get('isok') or 0) == 1 else 0
 
             try:
